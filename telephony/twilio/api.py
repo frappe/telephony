@@ -61,7 +61,8 @@ def generate_access_token():
     return {"token": token}
 
 
-@frappe.whitelist(allow_guest=True)
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)
 def voice(**kwargs):
     """This is a webhook called by twilio to get instructions when the voice call request comes to twilio server."""
     validate_twilio_request()
@@ -91,7 +92,8 @@ def voice(**kwargs):
     return Response(resp.to_xml(), mimetype="text/xml")
 
 
-@frappe.whitelist(allow_guest=True)
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)
 def twilio_incoming_call_handler(**kwargs):
     validate_twilio_request()
     args = frappe._dict(kwargs)
@@ -167,7 +169,8 @@ def update_call_log(call_sid, status=None):
     return
 
 
-@frappe.whitelist(allow_guest=True)
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)
 def update_recording_info(**kwargs):
     validate_twilio_request()
     try:
@@ -180,7 +183,8 @@ def update_recording_info(**kwargs):
         frappe.log_error(title=_("Failed to capture Twilio recording"))
 
 
-@frappe.whitelist(allow_guest=True)
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)
 def update_call_status_info(**kwargs):
     validate_twilio_request()
     try:
