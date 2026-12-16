@@ -175,7 +175,8 @@ def get_status_updater_url():
         "TP Exotel Settings", "webhook_verify_token"
     )
     return get_url(
-        f"api/method/telephony.exotel.handler.handle_request?key={webhook_verify_token}"
+        f"api/method/telephony.exotel.handler.handle_request?key={webhook_verify_token}",
+        allow_header_override=False,
     )
 
 
