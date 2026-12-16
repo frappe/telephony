@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
+from frappe.utils.password import set_encrypted_password
 
 from telephony.exotel.handler import get_status_updater_url
 from telephony.ftelephony.doctype.tp_twilio_settings import tp_twilio_settings
@@ -33,8 +34,11 @@ def request_from_other_host(headers=None):
 
 class TestCallbackUrls(IntegrationTestCase):
     def test_exotel_status_callback_uses_the_site_host(self):
-        frappe.db.set_single_value(
-            "TP Exotel Settings", "webhook_verify_token", "token-1200"
+        set_encrypted_password(
+            "TP Exotel Settings",
+            "TP Exotel Settings",
+            "token-1200",
+            "webhook_verify_token",
         )
         with request_from_other_host():
             self.assertIn(OTHER_HOST, frappe.utils.get_url())
