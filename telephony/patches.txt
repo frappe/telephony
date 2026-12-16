@@ -4,3 +4,4 @@
 
 [post_model_sync]
 # Patches added in this section will be executed after doctypes are migrated
+telephony.patches.v1_0.encrypt_exotel_webhook_verify_token

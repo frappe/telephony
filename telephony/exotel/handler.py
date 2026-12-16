@@ -1,3 +1,5 @@
+import hmac
+
 import bleach
 import frappe
 import requests
@@ -39,13 +41,19 @@ def handle_request(**kwargs):
             return
 
         call_payload = kwargs
+        call_log = get_call_log(call_payload)
+        agent = get_agent(call_payload)
 
-        frappe.publish_realtime("exotel_call", call_payload)  # nosemgrep
+        if call_agent := agent or get_call_log_agent(call_log):
+            frappe.publish_realtime(
+                "exotel_call", get_call_ui_payload(call_payload), user=call_agent
+            )
+
         status = call_payload.get("Status")
         if status == "free":
             return
 
-        if call_log := get_call_log(call_payload):
+        if call_log:
             update_call_log(call_payload, call_log=call_log)
         else:
             create_call_log(
@@ -54,7 +62,7 @@ def handle_request(**kwargs):
                 to_number=call_payload.get("DialWhomNumber"),
                 medium=call_payload.get("To"),
                 status=get_call_log_status(call_payload),
-                agent=get_agent(call_payload),
+                agent=agent,
             )
     except Exception:
         request_log.status = "Failed"
@@ -171,9 +179,7 @@ def get_all_exophones():
 def get_status_updater_url():
     from telephony.utils.site_url import get_site_url
 
-    webhook_verify_token = frappe.db.get_single_value(
-        "TP Exotel Settings", "webhook_verify_token"
-    )
+    webhook_verify_token = get_webhook_verify_token()
     return get_site_url(
         f"/api/method/telephony.exotel.handler.handle_request?key={webhook_verify_token}"
     )
@@ -183,14 +189,22 @@ def get_exotel_settings():
     return frappe.get_single("TP Exotel Settings")
 
 
+def get_webhook_verify_token():
+    return get_exotel_settings().get_password(
+        "webhook_verify_token", raise_exception=False
+    )
+
+
 def validate_request():
     # workaround security since exotel does not support request signature
     # /api/method/<exotel-integration-method>?key=<exotel-webhook=verify-token>
-    webhook_verify_token = frappe.db.get_single_value(
-        "TP Exotel Settings", "webhook_verify_token"
-    )
+    webhook_verify_token = get_webhook_verify_token()
     key = frappe.request.args.get("key")
-    is_valid = key and key == webhook_verify_token
+    is_valid = (
+        key
+        and webhook_verify_token
+        and hmac.compare_digest(key.encode(), webhook_verify_token.encode())
+    )
 
     if not is_valid:
         frappe.throw(_("Unauthorized request"), exc=frappe.PermissionError)
@@ -253,6 +267,37 @@ def get_agent(call_payload):
                 "name": ("not in", frappe.STANDARD_USERS),
             },
         )
+
+
+def get_call_log_agent(call_log):
+    if call_log:
+        return call_log.receiver if call_log.type == "Incoming" else call_log.caller
+
+
+# The Exotel webhook fields that the call UI reads. The request also carries
+# the webhook verify token, so never send the whole payload to the browser.
+CALL_UI_FIELDS = (
+    "CallSid",
+    "AgentEmail",
+    "EventType",
+    "Direction",
+    "Status",
+    "CallType",
+    "DialCallStatus",
+    "DialCallDuration",
+    "From",
+    "CallFrom",
+    "To",
+    "Legs[0][Status]",
+    "Legs[1][Status]",
+    "Legs[0][OnCallDuration]",
+)
+
+
+def get_call_ui_payload(call_payload):
+    return {
+        field: call_payload[field] for field in CALL_UI_FIELDS if field in call_payload
+    }
 
 
 def get_call_log_status(call_payload, direction="inbound"):
