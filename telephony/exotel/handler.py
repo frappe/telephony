@@ -169,14 +169,13 @@ def get_all_exophones():
 
 
 def get_status_updater_url():
-    from frappe.utils.data import get_url
+    from telephony.utils.site_url import get_site_url
 
     webhook_verify_token = frappe.db.get_single_value(
         "TP Exotel Settings", "webhook_verify_token"
     )
-    return get_url(
-        f"api/method/telephony.exotel.handler.handle_request?key={webhook_verify_token}",
-        allow_header_override=False,
+    return get_site_url(
+        f"/api/method/telephony.exotel.handler.handle_request?key={webhook_verify_token}"
     )
 
 
