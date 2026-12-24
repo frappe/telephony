@@ -4,6 +4,7 @@ import frappe
 from frappe import _
 from frappe.utils import get_host_name_from_request
 from twilio.request_validator import RequestValidator
+from twilio.twiml.voice_response import VoiceResponse
 from werkzeug.wrappers import Response
 
 from telephony.utils import link_call_with_contact, link_call_with_doc
@@ -97,11 +98,98 @@ def voice(**kwargs):
 def twilio_incoming_call_handler(**kwargs):
     validate_twilio_request()
     args = frappe._dict(kwargs)
-    call_details = TwilioCallDetails(args)
+    incoming_call = IncomingCall(args.From, args.To)
+    call_details = TwilioCallDetails(args, receiver=incoming_call.get_receiver())
     create_call_log(call_details)
 
-    resp = IncomingCall(args.From, args.To).process()
+    resp = incoming_call.process()
     return Response(resp.to_xml(), mimetype="text/xml")
+
+
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)
+def update_incoming_call_agent_status(**kwargs):
+    """This is a webhook called by twilio when one of the agents answers an incoming call,
+    and when the call to that agent is over, answered or not."""
+    validate_twilio_request()
+    try:
+        args = frappe._dict(kwargs)
+        is_answered = args.CallStatus in ("in-progress", "completed")
+        if not is_answered and not is_incoming_call_over(
+            args.ParentCallSid, args.agent
+        ):
+            # The others can still answer, or one of them has
+            return
+
+        call_log = get_locked_call_log(args.ParentCallSid)
+        if call_log.receiver and call_log.receiver != args.agent:
+            # The first agent to answer has the call
+            return
+
+        if is_answered:
+            call_log.receiver = args.agent
+        # Callbacks can arrive in any order, so the call may be over already
+        if args.CallStatus == "completed" or not call_log.end_time:
+            call_log.status = TwilioCallDetails.get_call_status(args.CallStatus)
+            if args.CallStatus != "in-progress":
+                set_end_time(call_log)
+        call_log.save(ignore_permissions=True)
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(title=_("Failed to update Twilio call status"))
+
+
+# nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)
+def update_incoming_call_result(**kwargs):
+    """This is a webhook called by twilio when the agent ends an incoming call, or when none
+    of the agents took it. Twilio waits for further instructions. It may not be called when the
+    caller hangs up first, see update_incoming_call_agent_status for that."""
+    validate_twilio_request()
+    args = frappe._dict(kwargs)
+    try:
+        call_log = get_locked_call_log(args.CallSid)
+        call_log.status = TwilioCallDetails.get_call_status(args.DialCallStatus)
+        set_end_time(call_log)
+        call_log.save(ignore_permissions=True)
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(title=_("Failed to update Twilio call status"))
+
+    if args.DialCallStatus == "completed":
+        resp = VoiceResponse()
+    else:
+        resp = IncomingCall.get_unavailable_response()
+    return Response(resp.to_xml(), mimetype="text/xml")
+
+
+def is_incoming_call_over(call_sid, agent):
+    """Tells if the whole call is over, now that this agent did not answer."""
+    receiver = frappe.db.get_value("TP Call Log", call_sid, "receiver")
+    if receiver:
+        # Either only this agent was rung, or another one has the call
+        return receiver == agent
+    # The caller may have hung up
+    call_details = Twilio.connect().get_call_info(call_sid)
+    return call_details.status not in ("queued", "ringing", "in-progress")
+
+
+def set_end_time(call_log):
+    if call_log.end_time:
+        return
+    # Twilio may not have closed the call yet, so it has no end time and duration
+    call_log.start_time = call_log.start_time or call_log.creation
+    call_log.end_time = frappe.utils.now_datetime()
+    call_log.duration = int(
+        frappe.utils.time_diff_in_seconds(call_log.end_time, call_log.start_time)
+    )
+
+
+def get_locked_call_log(call_sid):
+    # End the transaction first, so that the locked read is not tied to a snapshot
+    # taken before another webhook of the same call saved the log.
+    frappe.db.commit()  # nosemgrep
+    return frappe.get_doc("TP Call Log", call_sid, for_update=True)
 
 
 def create_call_log(call_details: TwilioCallDetails, link_doc=None):
