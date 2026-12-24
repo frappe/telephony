@@ -3,12 +3,18 @@ import json
 import frappe
 from frappe import _
 from frappe.utils import get_host_name_from_request
+from twilio.base.exceptions import TwilioRestException
 from twilio.request_validator import RequestValidator
 from werkzeug.wrappers import Response
 
 from telephony.utils import link_call_with_contact, link_call_with_doc
 
 from .twilio_handler import IncomingCall, Twilio, TwilioCallDetails
+
+FINAL_CALL_STATUSES = ("Completed", "Busy", "Failed", "No Answer", "Canceled")
+
+# https://www.twilio.com/docs/api/errors/21220
+CALL_NOT_ACTIVE_ERROR = 21220
 
 
 @frappe.whitelist()
@@ -130,43 +136,50 @@ def update_call_log(call_sid, status=None):
     if not (twilio and frappe.db.exists("TP Call Log", call_sid)):
         return
 
-    # Retry logic for update conflict when multiple requests are made
-    MAX_RETRIES = 3
-    for i in range(MAX_RETRIES):
-        try:
-            call_details = twilio.get_call_info(call_sid)
-            call_log = frappe.get_doc("TP Call Log", call_sid)
+    try:
+        call_details = twilio.get_call_info(call_sid)
 
-            call_log.status = TwilioCallDetails.get_call_status(
-                status or call_details.status
-            )
-            call_log.duration = call_details.duration
-            call_log.start_time = get_datetime_from_timestamp(call_details.start_time)
-            call_log.end_time = get_datetime_from_timestamp(call_details.end_time)
+        # Twilio sends the callbacks of a call in parallel. End the transaction,
+        # so that the locked read is not tied to a snapshot taken before another
+        # callback saved the log. No lock is held while waiting for Twilio.
+        frappe.db.commit()  # nosemgrep
+        call_log = frappe.get_doc("TP Call Log", call_sid, for_update=True)
 
-            call_log.save(ignore_permissions=True)
-            frappe.db.commit()  # nosemgrep
-            return call_log
+        call_log.status = get_next_call_status(
+            call_log.status,
+            TwilioCallDetails.get_call_status(status or call_details.status),
+        )
+        # These are empty until the call starts or ends. Keep what a later
+        # callback has already saved.
+        call_log.duration = call_details.duration or call_log.duration
+        call_log.start_time = (
+            get_datetime_from_timestamp(call_details.start_time) or call_log.start_time
+        )
+        call_log.end_time = (
+            get_datetime_from_timestamp(call_details.end_time) or call_log.end_time
+        )
 
-        except frappe.exceptions.TimestampMismatchError:
-            frappe.clear_messages()
-            if i == MAX_RETRIES - 1:
-                frappe.log_error(
-                    f"Failed to update call log {call_sid} after {MAX_RETRIES} retries",
-                    "Call Log Update Error",
-                )
-                raise
-            # Auto-retry will fetch fresh document on next iteration
-            continue
+        call_log.save(ignore_permissions=True)
+        frappe.db.commit()  # nosemgrep
+        return call_log
 
-        except Exception as e:
-            frappe.log_error(
-                f"Error while updating call record: {str(e)}\n{frappe.get_traceback()}",
-                "Call Log Update Error",
-            )
-            frappe.db.commit()  # nosemgrep
-            break
-    return
+    except Exception as e:
+        frappe.db.rollback()
+        frappe.log_error(
+            f"Error while updating call record: {str(e)}\n{frappe.get_traceback()}",
+            "Call Log Update Error",
+        )
+        frappe.db.commit()  # nosemgrep
+
+
+def get_next_call_status(current_status, new_status):
+    """Returns the status to save. Twilio does not send callbacks in order, so a
+    final status stays, and an answered call does not go back to ringing."""
+    if current_status in FINAL_CALL_STATUSES:
+        return current_status
+    if current_status == "In Progress" and new_status not in FINAL_CALL_STATUSES:
+        return current_status
+    return new_status
 
 
 # nosemgrep: guest-whitelisted-method
@@ -201,12 +214,23 @@ def update_call_status_info(**kwargs):
             "To": args.To,
         }
 
-        client = Twilio.get_twilio_client()
-        client.calls(args.ParentCallSid).user_defined_messages.create(
-            content=json.dumps(call_info)
-        )
+        # Only the browser that started an outgoing call can receive messages. The
+        # parent of an incoming call is the caller's phone.
+        call_type = frappe.db.get_value("TP Call Log", parent_call_sid, "type")
+        if call_type == "Outgoing":
+            send_message_to_caller(parent_call_sid, call_info)
     except Exception:
         frappe.log_error(title=_("Failed to update Twilio call status"))
+
+
+def send_message_to_caller(call_sid, message):
+    client = Twilio.get_twilio_client()
+    try:
+        client.calls(call_sid).user_defined_messages.create(content=json.dumps(message))
+    except TwilioRestException as e:
+        # The caller may hang up before the last callback arrives.
+        if e.code != CALL_NOT_ACTIVE_ERROR:
+            raise
 
 
 def get_datetime_from_timestamp(timestamp):
