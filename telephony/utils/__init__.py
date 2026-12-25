@@ -124,16 +124,22 @@ def get_contact(phone_number):
     )
 
     # Check if the number is associated with a contact
+    # Contact.phone is only the primary phone, all numbers are in the child table
     Contact = frappe.qb.DocType("Contact")
+    ContactPhone = frappe.qb.DocType("Contact Phone")
     normalized_phone = Replace(
         Replace(
-            Replace(Replace(Replace(Contact.phone, " ", ""), "-", ""), "(", ""), ")", ""
+            Replace(Replace(Replace(ContactPhone.phone, " ", ""), "-", ""), "(", ""),
+            ")",
+            "",
         ),
         "+",
         "",
     )
     query = (
         frappe.qb.from_(Contact)
+        .join(ContactPhone)
+        .on(ContactPhone.parent == Contact.name)
         .select(
             Contact.name,
             Contact.full_name,
@@ -141,8 +147,9 @@ def get_contact(phone_number):
             Contact.phone,
             Contact.mobile_no,
         )
+        .where(ContactPhone.parenttype == "Contact")
         .where(normalized_phone.like(f"%{cleaned_number}%"))
-        .orderby("modified", order=Order.desc)
+        .orderby(Contact.modified, order=Order.desc)
     )
     contacts = query.run(as_dict=True)
     return contacts[0] if contacts else {"mobile_no": phone_number}
