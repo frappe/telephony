@@ -9,6 +9,8 @@ from twilio.request_validator import RequestValidator
 from telephony.twilio.api import (
     twilio_incoming_call_handler,
     update_call_status_info,
+    update_incoming_call_agent_status,
+    update_incoming_call_result,
     update_recording_info,
     validate_twilio_request,
     voice,
@@ -67,6 +69,8 @@ class TestTwilioWebhookSignature(IntegrationTestCase):
             twilio_incoming_call_handler,
             update_recording_info,
             update_call_status_info,
+            update_incoming_call_agent_status,
+            update_incoming_call_result,
         ]
         self.make_request()
         with (

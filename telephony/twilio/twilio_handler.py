@@ -1,3 +1,6 @@
+import random
+from urllib.parse import urlencode
+
 import frappe
 from frappe import _
 from frappe.utils.password import get_decrypted_password
@@ -7,6 +10,10 @@ from twilio.rest import Client as TwilioClient
 from twilio.twiml.voice_response import Dial, VoiceResponse
 
 from .utils import get_public_url, merge_dicts
+
+# Twilio can ring this many phones and browsers at once
+# https://www.twilio.com/docs/voice/twiml/number#simultaneous-dialing
+MAX_SIMULTANEOUS_CALLS = 10
 
 
 class Twilio:
@@ -78,6 +85,14 @@ class Twilio:
         url_path = "/api/method/telephony.twilio.api.update_call_status_info"
         return get_public_url(url_path)
 
+    def get_incoming_call_agent_status_callback_url(self, agent: str):
+        url_path = "/api/method/telephony.twilio.api.update_incoming_call_agent_status"
+        return get_public_url(url_path) + "?" + urlencode({"agent": agent})
+
+    def get_incoming_call_result_url(self):
+        url_path = "/api/method/telephony.twilio.api.update_incoming_call_result"
+        return get_public_url(url_path)
+
     def generate_twilio_dial_response(self, from_number: str, to_number: str):
         """Generates voice call instructions to forward the call to agents Phone."""
         resp = VoiceResponse()
@@ -99,21 +114,31 @@ class Twilio:
     def get_call_info(self, call_sid):
         return self.twilio_client.calls(call_sid).fetch()
 
-    def generate_twilio_client_response(self, client, ring_tone="at"):
-        """Generates voice call instructions to forward the call to agents computer."""
+    def generate_twilio_incoming_response(self, agents: list[dict], ring_tone="at"):
+        """Generates voice call instructions to ring the phones and computers of all
+        the agents at once. Twilio connects the first to answer and stops the rest."""
         resp = VoiceResponse()
+        has_computer = any(a["call_receiving_device"] == "Computer" for a in agents)
         dial = Dial(
-            ring_tone=ring_tone,
+            action=self.get_incoming_call_result_url(),
+            method="POST",
+            ring_tone=ring_tone if has_computer else None,
             record=self.settings.record_calls,
             recording_status_callback=self.get_recording_status_callback_url(),
             recording_status_callback_event="completed",
         )
-        dial.client(
-            client,
-            status_callback_event="initiated ringing answered completed",
-            status_callback=self.get_update_call_status_callback_url(),
-            status_callback_method="POST",
-        )
+        for agent in agents:
+            status_callback = {
+                "status_callback_event": "answered completed",
+                "status_callback": self.get_incoming_call_agent_status_callback_url(
+                    agent["name"]
+                ),
+                "status_callback_method": "POST",
+            }
+            if agent["call_receiving_device"] == "Phone":
+                dial.number(agent["mobile_no"], **status_callback)
+            else:
+                dial.client(self.safe_identity(agent["name"]), **status_callback)
         resp.append(dial)
         return resp
 
@@ -136,31 +161,29 @@ class IncomingCall:
         self.from_number = from_number
         self.to_number = to_number
         self.meta = meta
+        self.attenders = get_call_attenders(get_twilio_number_owners(to_number))
+
+    def get_receiver(self):
+        """Returns the agent who gets the call, if that is known before it is answered."""
+        return self.attenders[0]["name"] if len(self.attenders) == 1 else ""
 
     def process(self):
         """Process the incoming call
-        * Figure out who is going to pick the call (call attender)
-        * Check call attender settings and forward the call to Phone
+        * Figure out who can pick the call (call attenders)
+        * Ring all of them, each on the device from their settings
         """
-        twilio = Twilio.connect()
-        owners = get_twilio_number_owners(self.to_number)
-        attender = get_the_call_attender(owners)
+        if not self.attenders:
+            return self.get_unavailable_response()
 
-        if not attender:
-            resp = VoiceResponse()
-            resp.say(
-                _("Agent is unavailable to take the call, please call after some time.")
-            )
-            return resp
+        return Twilio.connect().generate_twilio_incoming_response(self.attenders)
 
-        if attender["call_receiving_device"] == "Phone":
-            return twilio.generate_twilio_dial_response(
-                self.from_number, attender["mobile_no"]
-            )
-        else:
-            return twilio.generate_twilio_client_response(
-                twilio.safe_identity(attender["name"])
-            )
+    @staticmethod
+    def get_unavailable_response():
+        resp = VoiceResponse()
+        resp.say(
+            _("Agent is unavailable to take the call, please call after some time.")
+        )
+        return resp
 
 
 def get_twilio_number_owners(phone_number):
@@ -204,23 +227,31 @@ def get_active_loggedin_users(users):
     return [row[0] for row in set(rows)]
 
 
-def get_the_call_attender(owners):
-    """Get attender details from list of owners"""
+def get_call_attenders(owners):
+    """Get details of the owners who can take a call now, at most as many as Twilio can ring"""
     if not owners:
-        return
+        return []
     current_loggedin_users = get_active_loggedin_users(list(owners.keys()))
 
-    for name, details in owners.items():
-        if (details["call_receiving_device"] == "Phone" and details["mobile_no"]) or (
+    attenders = [
+        details
+        for name, details in owners.items()
+        if (details["call_receiving_device"] == "Phone" and details["mobile_no"])
+        or (
             details["call_receiving_device"] == "Computer"
             and name in current_loggedin_users
-        ):
-            return details
+        )
+    ]
+    if len(attenders) > MAX_SIMULTANEOUS_CALLS:
+        # Pick anew for each call, so that nobody is always left out
+        attenders = random.sample(attenders, MAX_SIMULTANEOUS_CALLS)
+    return attenders
 
 
 class TwilioCallDetails:
-    def __init__(self, call_info, call_from=None, call_to=None):
+    def __init__(self, call_info, call_from=None, call_to=None, receiver=""):
         self.call_info = call_info
+        self.receiver = receiver
         self.account_sid = call_info.get("AccountSid")
         self.application_sid = call_info.get("ApplicationSid")
         self.call_sid = call_info.get("CallSid")
@@ -258,9 +289,7 @@ class TwilioCallDetails:
             identity = caller.replace("client:", "").strip()
             caller = Twilio.emailid_from_identity(identity) if identity else ""
         else:
-            owners = get_twilio_number_owners(to_number)
-            attender = get_the_call_attender(owners)
-            receiver = attender["name"] if attender else ""
+            receiver = self.receiver
 
         return {
             "type": direction,
